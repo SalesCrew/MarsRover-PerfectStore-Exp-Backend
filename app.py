@@ -186,6 +186,103 @@ def question_analysis_parts(row: Dict[str, Any], historical_analysis: bool) -> T
     return analysis_key, analysis_label
 
 
+def row_quarter(row: Dict[str, Any]) -> Tuple[str, str]:
+    quarter_key = str(row.get("quarterKey", "")).strip()
+    quarter_label = str(row.get("quarterLabel", "")).strip()
+    if not quarter_key:
+        month_key = str(row.get("monthKey", "")).strip()
+        quarter_key, quarter_label = derive_quarter(month_key, str(row.get("monthLabel", "")).strip() or month_key)
+    return quarter_key, quarter_label or quarter_key
+
+
+def new_counts() -> Dict[str, int]:
+    return {"yes": 0, "total": 0}
+
+
+def quarter_target_scores(rows: List[Dict[str, Any]], group_field: str) -> List[Dict[str, Any]]:
+    """Distribution and quality scores per reporting quarter and group (GL or chain).
+
+    An answer counts towards the distribution score when its question is a
+    Distributionsziel and towards the quality score when it is a Qualitaetsziel.
+    Questions without either target do not belong to any score.
+    """
+    quarter_labels: Dict[str, str] = {}
+    scores: Dict[Tuple[str, str], Dict[str, Dict[str, int]]] = defaultdict(
+        lambda: {"distribution": new_counts(), "quality": new_counts()}
+    )
+    for row in rows:
+        quarter_key, quarter_label = row_quarter(row)
+        quarter_labels.setdefault(quarter_key, quarter_label)
+        group = str(row.get(group_field, "")).strip() or "Unbekannt"
+        yes = 1 if bool(row.get("answerBoolean", False)) else 0
+        for target, flag in (("distribution", "distributionsziel"), ("quality", "qualitaetsziel")):
+            if bool(row.get(flag, False)):
+                counts = scores[(quarter_key, group)][target]
+                counts["total"] += 1
+                counts["yes"] += yes
+
+    ordered = sorted(scores.items(), key=lambda item: (quarter_sort_key(item[0][0]), item[0][1].casefold()))
+    return [
+        {"quarterKey": quarter_key, "quarterLabel": quarter_labels[quarter_key], "group": group, **counts}
+        for (quarter_key, group), counts in ordered
+    ]
+
+
+def quarter_item_scores(
+    rows: List[Dict[str, Any]],
+    item_of: Any,
+    item_order: List[str],
+) -> List[Dict[str, Any]]:
+    """Score per reporting quarter and item, with the target the item counts towards."""
+    quarter_labels: Dict[str, str] = {}
+    item_labels: Dict[str, str] = {}
+    scores: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for row in rows:
+        quarter_key, quarter_label = row_quarter(row)
+        quarter_labels.setdefault(quarter_key, quarter_label)
+        item_key, item_label = item_of(row)
+        item_labels.setdefault(item_key, item_label)
+        entry = scores.setdefault(
+            (quarter_key, item_key),
+            {"yes": 0, "total": 0, "distribution": False, "quality": False},
+        )
+        entry["total"] += 1
+        entry["yes"] += 1 if bool(row.get("answerBoolean", False)) else 0
+        entry["distribution"] = entry["distribution"] or bool(row.get("distributionsziel", False))
+        entry["quality"] = entry["quality"] or bool(row.get("qualitaetsziel", False))
+
+    position = {key: index for index, key in enumerate(item_order)}
+    ordered = sorted(
+        scores.items(),
+        key=lambda item: (
+            quarter_sort_key(item[0][0]),
+            position.get(item[0][1], len(position)),
+            item_labels[item[0][1]].casefold(),
+        ),
+    )
+    result = []
+    for (quarter_key, item_key), entry in ordered:
+        targets = [label for flag, label in (("distribution", "Distribution"), ("quality", "Qualität")) if entry[flag]]
+        result.append({
+            "quarterKey": quarter_key,
+            "quarterLabel": quarter_labels[quarter_key],
+            "item": item_labels[item_key],
+            "target": " + ".join(targets) or "Ohne Ziel",
+            "yes": entry["yes"],
+            "total": entry["total"],
+        })
+    return result
+
+
+def score_cells(counts: Dict[str, int]) -> List[Any]:
+    """Ja, Gesamt and share; empty when the quarter has no answers for this score."""
+    total = counts.get("total", 0)
+    if total <= 0:
+        return [None, None, None]
+    yes = counts.get("yes", 0)
+    return [yes, total, yes / total]
+
+
 def build_workbook_bytes(payload: Dict[str, Any]) -> bytes:
     output = BytesIO()
     rows: List[Dict[str, Any]] = payload.get("rows", []) or []
@@ -451,6 +548,76 @@ def build_workbook_bytes(payload: Dict[str, Any]) -> bytes:
     ad_sheet.set_column(2, 3, 10)
     ad_sheet.set_column(4, 4, 14, fmt_percent)
 
+    # Quarterly scores: Distribution and quality separately, per GL, per chain and per item.
+    def write_score_table(sheet: Any, table_name: str, headers: List[str], percent_columns: List[int], values: List[List[Any]]) -> None:
+        if not values:
+            sheet.write_row(0, 0, headers, fmt_header)
+            sheet.write(1, 0, "Keine Distributions- oder Qualitätsziel-Fragen in dieser Auswahl.", fmt_note)
+            return
+        sheet.add_table(
+            0,
+            0,
+            len(values),
+            len(headers) - 1,
+            {
+                "name": table_name,
+                "style": "Table Style Medium 2",
+                "columns": [
+                    {"header": header, **({"format": fmt_percent} if index in percent_columns else {})}
+                    for index, header in enumerate(headers)
+                ],
+            },
+        )
+        for row_index, row_values in enumerate(values, start=1):
+            for column_index, value in enumerate(row_values):
+                if value is not None:
+                    sheet.write(row_index, column_index, value, fmt_percent if column_index in percent_columns else None)
+        sheet.freeze_panes(1, 0)
+
+    target_headers = ["Distri Ja", "Distri Gesamt", "Distri-Score", "Qualität Ja", "Qualität Gesamt", "Qualitäts-Score"]
+    for sheet_name, table_name, group_header, group_field in (
+        ("Scores_GL_Quartal", "ScoresGL", "GL", "glName"),
+        ("Scores_Kette_Quartal", "ScoresKette", "Handelskette", "chain"),
+    ):
+        sheet = workbook.add_worksheet(sheet_name)
+        write_score_table(
+            sheet,
+            table_name,
+            ["Quartal", group_header] + target_headers,
+            [4, 7],
+            [
+                [score["quarterLabel"], score["group"]] + score_cells(score["distribution"]) + score_cells(score["quality"])
+                for score in quarter_target_scores(raw_rows, group_field)
+            ],
+        )
+        sheet.set_column(0, 0, 12)
+        sheet.set_column(1, 1, 26)
+        sheet.set_column(2, 3, 13)
+        sheet.set_column(4, 4, 14)
+        sheet.set_column(5, 6, 15)
+        sheet.set_column(7, 7, 16)
+
+    item_score_sheet = workbook.add_worksheet("Scores_Item_Quartal")
+    write_score_table(
+        item_score_sheet,
+        "ScoresItem",
+        ["Quartal", "Item", "Ziel", "Ja", "Gesamt", "Score"],
+        [5],
+        [
+            [score["quarterLabel"], score["item"], score["target"]] + score_cells(score)
+            for score in quarter_item_scores(
+                raw_rows,
+                lambda row: (question_analysis_parts(row, historical_analysis)[0], canonical_question_label(row)),
+                question_order,
+            )
+        ],
+    )
+    item_score_sheet.set_column(0, 0, 12)
+    item_score_sheet.set_column(1, 1, 60)
+    item_score_sheet.set_column(2, 2, 24)
+    item_score_sheet.set_column(3, 4, 10)
+    item_score_sheet.set_column(5, 5, 12)
+
     chains_from_rows = sorted({str(r.get("chain", "")).strip() for r in raw_rows if str(r.get("chain", "")).strip()})
     questions_from_rows = [question_label_by_id.get(qid, qid) for qid in question_order]
     gl_from_rows = sorted({str(r.get("glName", "")).strip() for r in raw_rows if str(r.get("glName", "")).strip()})
@@ -512,6 +679,11 @@ def build_workbook_bytes(payload: Dict[str, Any]) -> bytes:
         dashboard.write("A11", f"Antwortdatum: {start_label} bis {end_label} (inklusive, Europe/Vienna)", fmt_note)
     if payload.get("quarterBasis") == "questionnaire" and not quarter_compression_enabled:
         dashboard.write("A12", "Quartale: Perfect-Store-Fragebogen. Monat/KW: tatsächliches Antwortdatum.", fmt_note)
+    dashboard.write(
+        "A13",
+        "Distri- und Qualitäts-Score pro Quartal: Blätter Scores_GL_Quartal, Scores_Kette_Quartal, Scores_Item_Quartal.",
+        fmt_note,
+    )
 
     chart_data = workbook.add_worksheet("ChartData")
     chart_data.write_row(0, 0, ["QuarterKey", "Quartal", "Ja", "Gesamt", "Distribution"], fmt_header)

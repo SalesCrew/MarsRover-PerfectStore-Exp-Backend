@@ -34,6 +34,18 @@ extensions such as Q2 until July 10); month/week views retain the actual respons
 The chart's percentage axis uses one decimal, a fixed 0–100% range, and
 ten-percentage-point tick intervals.
 
+Three sheets list quarterly scores per reporting quarter (same quarter basis as
+`Chart!B7` = `Quartal`):
+
+- `Scores_GL_Quartal` and `Scores_Kette_Quartal`: per GL or Handelskette, the
+  distribution score (answers to questions marked `Distributionsziel`) and,
+  separately, the quality score (answers to questions marked `Qualitätsziel`),
+  each as Ja, Gesamt and share. Cells stay empty when a group had no answers for
+  a score in that quarter; groups that only answered questions without a target
+  are left out.
+- `Scores_Item_Quartal`: per item (question), Ja, Gesamt and share, with the
+  target it counts towards (`Distribution`, `Qualität` or `Ohne Ziel`).
+
 ## Deployment
 
 - Deploy this folder as a separate Railway service.

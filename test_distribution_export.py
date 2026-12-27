@@ -52,6 +52,54 @@ def single_quarter_payload():
     return payload
 
 
+SCORE_QUESTIONS = {
+    "d1": ("Hat Artikel A einen Regalplatz?", True, False),
+    "d2": ("Hat Artikel B einen Regalplatz?", True, False),
+    "q1": ("Ist die Platzierung auf Augenhöhe?", False, True),
+    "x1": ("Gab es eine Aktion?", False, False),
+}
+
+
+def scores_payload():
+    answers = [
+        # quarter, GL, chain, question, yes
+        (3, "GL Nord", "Spar", "d1", True), (3, "GL Nord", "Spar", "d2", False),
+        (3, "GL Nord", "Spar", "q1", True), (3, "GL Nord", "Spar", "x1", True),
+        (3, "GL Süd", "Billa", "d1", True), (3, "GL Süd", "Billa", "d2", True),
+        (3, "GL Süd", "Billa", "x1", False),
+        (3, "GL Ost", "Spar", "x1", True),
+        (4, "GL Nord", "Billa", "d1", False), (4, "GL Nord", "Billa", "q1", False),
+    ]
+    rows = []
+    for index, (quarter, gl, chain, qid, yes) in enumerate(answers):
+        month = quarter * 3
+        label, distribution, quality = SCORE_QUESTIONS[qid]
+        rows.append({
+            "dateKey": f"2026-{month:02d}-08", "dateLabel": f"08.{month:02d}.2026",
+            "monthKey": f"2026-{month:02d}", "monthLabel": f"{month:02d}.2026",
+            "quarterKey": f"2026-Q{quarter}", "quarterLabel": f"Q{quarter} 2026",
+            "weekKey": f"2026-W{month * 4}", "weekLabel": f"KW {month * 4} 2026",
+            "fragebogenName": "Perfect Store Test", "questionId": qid, "questionLabel": label,
+            "distributionsziel": distribution, "qualitaetsziel": quality, "answerBoolean": yes,
+            "marketName": f"Testmarkt {index}", "marketInternalId": str(100 + index),
+            "chain": chain, "glName": gl, "responseId": f"r{index}",
+        })
+    return {
+        "fragebogen": [{"id": "fb", "name": "Perfect Store Test"}],
+        "selectedQuestions": [{"id": qid, "label": label} for qid, (label, _, _) in SCORE_QUESTIONS.items()],
+        "quarterBasis": "questionnaire", "rows": rows,
+    }
+
+
+def sheet_rows(cells, columns, first_row=2):
+    rows = []
+    row = first_row
+    while f"A{row}" in cells:
+        rows.append([cells.get(f"{column}{row}") for column in columns])
+        row += 1
+    return rows
+
+
 def worksheet_cells(archive, name):
     workbook = ET.fromstring(archive.read("xl/workbook.xml"))
     sheet_names = [sheet.get("name") for sheet in workbook.find("m:sheets", NS)]
@@ -140,6 +188,72 @@ class DistributionWorkbookTest(unittest.TestCase):
         payload["rows"] = []
         with ZipFile(BytesIO(build_workbook_bytes(payload))) as archive:
             self.assertNotIn("xl/charts/chart1.xml", archive.namelist())
+
+    def test_gl_scores_split_distribution_and_quality_per_quarter(self):
+        with ZipFile(BytesIO(build_workbook_bytes(scores_payload()))) as archive:
+            cells = worksheet_cells(archive, "Scores_GL_Quartal")
+            self.assertEqual(
+                [cells[f"{column}1"] for column in "ABCDEFGH"],
+                ["Quartal", "GL", "Distri Ja", "Distri Gesamt", "Distri-Score",
+                 "Qualität Ja", "Qualität Gesamt", "Qualitäts-Score"],
+            )
+            # GL Ost only answered a question without target and therefore has no score row.
+            # A GL without quality questions keeps empty quality cells instead of 0 %.
+            self.assertEqual(sheet_rows(cells, "ABCDEFGH"), [
+                ["Q3 2026", "GL Nord", "1", "2", "0.5", "1", "1", "1"],
+                ["Q3 2026", "GL Süd", "2", "2", "1", None, None, None],
+                ["Q4 2026", "GL Nord", "0", "1", "0", "0", "1", "0"],
+            ])
+
+    def test_chain_scores_follow_the_answering_market_chain(self):
+        with ZipFile(BytesIO(build_workbook_bytes(scores_payload()))) as archive:
+            cells = worksheet_cells(archive, "Scores_Kette_Quartal")
+            self.assertEqual(cells["B1"], "Handelskette")
+            self.assertEqual(sheet_rows(cells, "ABCDEFGH"), [
+                ["Q3 2026", "Billa", "2", "2", "1", None, None, None],
+                ["Q3 2026", "Spar", "1", "2", "0.5", "1", "1", "1"],
+                ["Q4 2026", "Billa", "0", "1", "0", "0", "1", "0"],
+            ])
+
+    def test_item_scores_keep_question_order_and_name_their_target(self):
+        with ZipFile(BytesIO(build_workbook_bytes(scores_payload()))) as archive:
+            cells = worksheet_cells(archive, "Scores_Item_Quartal")
+            self.assertEqual([cells[f"{column}1"] for column in "ABCDEF"], ["Quartal", "Item", "Ziel", "Ja", "Gesamt", "Score"])
+            self.assertEqual(sheet_rows(cells, "ABCDEF"), [
+                ["Q3 2026", "Hat Artikel A einen Regalplatz?", "Distribution", "2", "2", "1"],
+                ["Q3 2026", "Hat Artikel B einen Regalplatz?", "Distribution", "1", "2", "0.5"],
+                ["Q3 2026", "Ist die Platzierung auf Augenhöhe?", "Qualität", "1", "1", "1"],
+                ["Q3 2026", "Gab es eine Aktion?", "Ohne Ziel", "2", "3", "0.6666666666666666"],
+                ["Q4 2026", "Hat Artikel A einen Regalplatz?", "Distribution", "0", "1", "0"],
+                ["Q4 2026", "Ist die Platzierung auf Augenhöhe?", "Qualität", "0", "1", "0"],
+            ])
+            tables = "".join(archive.read(name).decode() for name in archive.namelist() if name.startswith("xl/tables/"))
+            for table in ("RawTable", "ScoresGL", "ScoresKette", "ScoresItem"):
+                self.assertIn(f'name="{table}"', tables)
+            self.assertIn("Scores_GL_Quartal, Scores_Kette_Quartal, Scores_Item_Quartal", archive.read("xl/sharedStrings.xml").decode())
+
+    def test_score_sheets_merge_copied_questions_by_questionnaire_quarter(self):
+        with ZipFile(BytesIO(build_workbook_bytes(sample_payload()))) as archive:
+            self.assertEqual(sheet_rows(worksheet_cells(archive, "Scores_Item_Quartal"), "ABCDEF"), [
+                ["Q2 2026", "Produkt verfügbar?", "Distribution", "5", "7", "0.7142857142857143"],
+                ["Q3 2026", "Produkt verfügbar?", "Distribution", "26", "35", "0.7428571428571429"],
+            ])
+            self.assertEqual(sheet_rows(worksheet_cells(archive, "Scores_GL_Quartal"), "ABCDE"), [
+                ["Q2 2026", "Test GL", "5", "7", "0.7142857142857143"],
+                ["Q3 2026", "Test GL", "26", "35", "0.7428571428571429"],
+            ])
+
+    def test_score_sheets_explain_an_empty_selection(self):
+        payload = scores_payload()
+        payload["rows"] = [row for row in payload["rows"] if row["questionId"] == "x1"]
+        with ZipFile(BytesIO(build_workbook_bytes(payload))) as archive:
+            for sheet in ("Scores_GL_Quartal", "Scores_Kette_Quartal"):
+                cells = worksheet_cells(archive, sheet)
+                self.assertEqual(cells["A2"], "Keine Distributions- oder Qualitätsziel-Fragen in dieser Auswahl.")
+            tables = "".join(archive.read(name).decode() for name in archive.namelist() if name.startswith("xl/tables/"))
+            self.assertNotIn('name="ScoresGL"', tables)
+            # The item sheet still lists questions without a target.
+            self.assertEqual(worksheet_cells(archive, "Scores_Item_Quartal")["C2"], "Ohne Ziel")
 
 
 if __name__ == "__main__":
